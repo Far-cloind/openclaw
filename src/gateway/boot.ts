@@ -140,6 +140,7 @@ export async function runBootOnce(params: {
   deps: CliDeps;
   workspaceDir: string;
   agentId?: string;
+  sessionKeys?: string[]; // Optional: if provided, run boot on all specified session keys
 }): Promise<BootRunResult> {
   const bootRuntime: RuntimeEnv = {
     log: () => {},
@@ -159,45 +160,61 @@ export async function runBootOnce(params: {
     return { status: "skipped", reason: result.status };
   }
 
-  const sessionKey = params.agentId
-    ? resolveAgentMainSessionKey({ cfg: params.cfg, agentId: params.agentId })
-    : resolveMainSessionKey(params.cfg);
   const message = buildBootPrompt(result.content ?? "");
   const sessionId = generateBootSessionId();
-  const mappingSnapshot = snapshotMainSessionMapping({
-    cfg: params.cfg,
-    sessionKey,
-  });
 
-  let agentFailure: string | undefined;
-  try {
-    await agentCommand(
-      {
-        message,
-        sessionKey,
-        sessionId,
-        deliver: false,
-        senderIsOwner: true,
-      },
-      bootRuntime,
-      params.deps,
-    );
-  } catch (err) {
-    agentFailure = err instanceof Error ? err.message : String(err);
-    log.error(`boot: agent run failed: ${agentFailure}`);
+  // Determine which session keys to run boot on
+  const sessionKeysToRun = params.sessionKeys ?? [
+    params.agentId
+      ? resolveAgentMainSessionKey({ cfg: params.cfg, agentId: params.agentId })
+      : resolveMainSessionKey(params.cfg),
+  ];
+
+  let hasAnyFailure = false;
+  const failures: string[] = [];
+
+  for (const sessionKey of sessionKeysToRun) {
+    const mappingSnapshot = snapshotMainSessionMapping({
+      cfg: params.cfg,
+      sessionKey,
+    });
+
+    let agentFailure: string | undefined;
+    try {
+      await agentCommand(
+        {
+          message,
+          sessionKey,
+          sessionId,
+          deliver: false,
+          senderIsOwner: true,
+        },
+        bootRuntime,
+        params.deps,
+      );
+    } catch (err) {
+      agentFailure = err instanceof Error ? err.message : String(err);
+      log.error(`boot: agent run failed for ${sessionKey}: ${agentFailure}`);
+    }
+
+    const mappingRestoreFailure = await restoreMainSessionMapping(mappingSnapshot);
+    if (mappingRestoreFailure) {
+      log.error(`boot: failed to restore main session mapping for ${sessionKey}: ${mappingRestoreFailure}`);
+    }
+
+    if (agentFailure || mappingRestoreFailure) {
+      hasAnyFailure = true;
+      if (agentFailure) {
+        failures.push(`${sessionKey}: agent run failed: ${agentFailure}`);
+      }
+      if (mappingRestoreFailure) {
+        failures.push(`${sessionKey}: mapping restore failed: ${mappingRestoreFailure}`);
+      }
+    }
   }
 
-  const mappingRestoreFailure = await restoreMainSessionMapping(mappingSnapshot);
-  if (mappingRestoreFailure) {
-    log.error(`boot: failed to restore main session mapping: ${mappingRestoreFailure}`);
-  }
-
-  if (!agentFailure && !mappingRestoreFailure) {
+  if (!hasAnyFailure) {
     return { status: "ran" };
   }
-  const reasonParts = [
-    agentFailure ? `agent run failed: ${agentFailure}` : undefined,
-    mappingRestoreFailure ? `mapping restore failed: ${mappingRestoreFailure}` : undefined,
-  ].filter((part): part is string => Boolean(part));
-  return { status: "failed", reason: reasonParts.join("; ") };
+  return { status: "failed", reason: failures.join("; ") };
 }
